@@ -1,0 +1,12 @@
+# Optional root helper: lets the unprivileged sentinel read SMART data.
+# Install with the commands printed by `./install.sh --root-helper`.
+[Unit]
+Description=sentinel: save SMART data where the user check can read it
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/sentinel smart-dump
+Nice=19
+IOSchedulingClass=idle
+ProtectHome=true
+PrivateNetwork=true

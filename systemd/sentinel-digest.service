@@ -1,0 +1,9 @@
+[Unit]
+Description=sentinel: daily digest
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/sentinel digest --notify
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=180

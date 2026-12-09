@@ -1,0 +1,10 @@
+[Unit]
+Description=sentinel: daily digest at @DIGEST_AT@
+
+[Timer]
+OnCalendar=*-*-* @DIGEST_AT@:00
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

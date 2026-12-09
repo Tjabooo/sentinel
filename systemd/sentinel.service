@@ -1,0 +1,9 @@
+[Unit]
+Description=sentinel: health check
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/sentinel run --quiet
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=180

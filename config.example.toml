@@ -1,0 +1,71 @@
+# sentinel configuration. Copy to ~/.config/sentinel/config.toml and change what you need:
+# every key is optional, the values below are the defaults.
+
+[notify]
+# Where alarms go. "auto" = desktop notification (notify-send) unless a command is set below.
+desktop = "auto"
+# A command for headless machines: the message is appended as the last argument.
+# Example: command = "~/bin/send-to-phone"
+command = ""
+# Which findings interrupt you. The rest only show up in `sentinel status` and the digest.
+# Kinds: crash, disk_write, disk_fill, smart, io, unit, journal, kernel, thermal
+alarm_kinds = ["crash", "disk_write", "disk_fill", "smart", "io"]
+# Remind about a problem that is still there after this many days (0 = never).
+renotify_days = 7
+# `sentinel digest --notify` (the daily timer) sends the digest when it has news.
+digest = true
+
+[crashes]
+enabled = true
+# How many top frames of the crashing thread make up a signature.
+frames = 3
+# Executable globs to leave out completely, e.g. ["/tmp/*", "*/scratch/*"].
+ignore_exe = []
+
+[units]
+enabled = true
+# Unit name globs whose failures you do not care about.
+ignore = []
+
+[journal]
+enabled = true
+# Flag any unit/identifier logging more than this.
+warn_lines_per_hour = 3000
+# Emitter globs that may be as chatty as they like.
+ignore = []
+# Stop counting an interval after this many lines (a flood that size is flagged anyway).
+max_lines = 400000
+# How many emitters `status` lists.
+top = 8
+
+[disks]
+enabled = true
+# SSD write alarm, in GB per 24 h. Spinning disks are only checked with an override.
+write_warn_gb_per_day = 300
+# Device name or /dev/disk/by-id glob -> GB per day (0 = never warn).
+# Example: write_warn_overrides = { "nvme1n1" = 1500, "sdb" = 0 }
+write_warn_overrides = {}
+ignore_devices = ["loop*", "ram*", "zram*", "dm-*", "md*", "sr*", "fd*", "nbd*"]
+# Fill alarm: less than this many days left at the 7-day growth rate, or fuller than this.
+fill_warn_days = 14
+fill_warn_percent = 92
+# Per-mount limits. Example: fill_overrides = { "/srv/media" = { percent = 98, days = 3 } }
+fill_overrides = {}
+ignore_mounts = []
+# SMART: read the root helper's dumps from smart_dir if there are any, else try smartctl.
+smart = true
+smart_dir = "/var/lib/sentinel/smart"
+smart_interval_hours = 6
+
+[kernel]
+enabled = true
+# Extra regular expressions that count as disk I/O errors (alarm).
+io_patterns = []
+
+[thermals]
+enabled = true
+# Flag a sensor above this (or 5 °C under the sensor's own critical value, if that is lower).
+warn_c = 95
+# Sensor glob -> limit in °C (0 = never flag). Example: warn_overrides = { "k10temp/*" = 92 }
+warn_overrides = {}
+ignore = []

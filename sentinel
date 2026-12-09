@@ -1,0 +1,2007 @@
+#!/usr/bin/env python3
+"""sentinel: a small per-machine health watcher for Linux boxes.
+
+It notices slow-burning trouble (repeating crashes, failed units, journal floods, SSD write
+storms, filling disks, SMART trouble, kernel I/O errors, heat) and tells you once, not every time.
+
+    sentinel run              one check (the 15-minute timer runs this)
+    sentinel status [--json]  what the last check saw
+    sentinel digest           what changed since the last digest
+    sentinel ack KEY          silence a known crash signature or problem
+    sentinel show SIGNATURE   details of one crash signature
+
+Python 3.11+, standard library only. State lives in ~/.local/state/sentinel/.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fcntl
+import fnmatch
+import hashlib
+import html
+import json
+import os
+import re
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+try:
+    import tomllib
+except ImportError:  # Python < 3.11: run on defaults
+    tomllib = None
+
+VERSION = "0.1.0"
+SCHEMA = 1
+DAY = 86400
+HOUR = 3600
+COREDUMP_MESSAGE_ID = "fc2e22bc6ee647b6b90729ab34a250b1"
+
+DEFAULTS = {
+    "notify": {
+        "desktop": "auto",  # true / false / "auto" (desktop unless a command is set)
+        "command": "",  # e.g. "~/bin/send-to-phone"; the message is appended as the last argument
+        "alarm_kinds": ["crash", "disk_write", "disk_fill", "smart", "io"],
+        "renotify_days": 7,  # remind about a problem that is still there (0 = never)
+        "digest": True,  # `sentinel digest --notify` sends non-empty digests
+    },
+    "crashes": {"enabled": True, "frames": 3, "ignore_exe": []},
+    "units": {"enabled": True, "ignore": []},
+    "journal": {"enabled": True, "warn_lines_per_hour": 3000, "ignore": [], "max_lines": 400000, "top": 8},
+    "disks": {
+        "enabled": True,
+        "write_warn_gb_per_day": 300,  # SSDs only; spinning disks need an override to be checked
+        "write_warn_overrides": {},  # device name or id glob -> GB/day (0 = never warn)
+        "ignore_devices": ["loop*", "ram*", "zram*", "dm-*", "md*", "sr*", "fd*", "nbd*"],
+        "fill_warn_days": 14,
+        "fill_warn_percent": 92,
+        "fill_overrides": {},  # mount glob -> {days = N, percent = N}
+        "ignore_mounts": [],
+        "smart": True,
+        "smart_dir": "/var/lib/sentinel/smart",
+        "smart_interval_hours": 6,
+    },
+    "kernel": {"enabled": True, "io_patterns": []},
+    "thermals": {"enabled": True, "warn_c": 95, "warn_overrides": {}, "ignore": []},
+}
+
+LOCAL_FS = {
+    "ext2", "ext3", "ext4", "btrfs", "xfs", "f2fs", "vfat", "exfat", "ntfs", "ntfs3", "fuseblk",
+    "zfs", "bcachefs", "jfs", "reiserfs", "nilfs2",
+}
+
+IO_PATTERNS = [
+    r"I/O error", r"blk_update_request", r"critical (medium|target) error", r"Medium Error",
+    r"Unrecovered read error", r"failed command:", r"ata\d+(\.\d+)?: (exception|SError|COMRESET failed)",
+    r"nvme\d*\w*: .*(timeout|controller is down|Removing after probe failure|I/O \d+ QID)",
+    r"EXT4-fs error", r"BTRFS (error|critical)", r"XFS .*(error|corrupt)", r"Buffer I/O error",
+    r"FAT-fs .*error", r"uncorrectable", r"device offline", r"rejecting I/O", r"\bUNC\b",
+    r"SMART", r"Sense Key", r"hardware error",
+]
+DEVICE_RE = re.compile(r"\b(sd[a-z]+|nvme\d+n\d+|nvme\d+|mmcblk\d+|ata\d+)(?:p?\d+)?\b")
+FRAME_RE = re.compile(r"^#\d+\s+0x[0-9a-fA-F]+\s+(.*?)\s+\((.*)\)\s*$")
+
+# Kernel errors that are not disk I/O but still worth a warning. Everything else is only listed.
+NOTABLE_PATTERNS = [
+    ("oom", r"Out of memory|oom-kill|Memory cgroup out of memory"),
+    ("gpu-reset", r"ring \S+ timeout|GPU reset|ring reset|ring \S+ reset|\*ERROR\* .*timed out"),
+    ("mce", r"Machine check|\bmce:|Hardware Error"),
+    ("swap-write", r"Write-error on swap-device"),
+]
+
+# How long an error stays listed as a problem after it was last seen (errors are events, not states).
+STICKY = {"io": 7 * DAY, "kernel": DAY}
+# How long a condition must be gone before it may fire as "new" again.
+CLEAR_AFTER = {"journal": DAY, "disk_write": DAY, "disk_fill": DAY, "thermal": DAY,
+               "io": 7 * DAY, "kernel": 7 * DAY, "smart": 7 * DAY}
+# Kinds that may notify again after one day when they keep getting worse.
+FAST_RENOTIFY = {"smart", "io"}
+
+
+# --------------------------------------------------------------------------- system access
+
+class System:
+    """Everything sentinel reads from the machine goes through here, so tests can fake it."""
+
+    def now(self):
+        return time.time()
+
+    def hostname(self):
+        return socket.gethostname()
+
+    def run(self, argv, timeout=30):
+        try:
+            p = subprocess.run(argv, capture_output=True, text=True, errors="replace",
+                               timeout=timeout, stdin=subprocess.DEVNULL)
+            return p.returncode, p.stdout, p.stderr
+        except FileNotFoundError:
+            return 127, "", "not found: %s" % argv[0]
+        except subprocess.TimeoutExpired:
+            return 124, "", "timeout: %s" % argv[0]
+        except OSError as e:
+            return 126, "", str(e)
+
+    def run_lines(self, argv, timeout=120):
+        """Yield stdout lines without holding the whole output in memory."""
+        try:
+            p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 stdin=subprocess.DEVNULL, text=True, errors="replace")
+        except OSError:
+            return
+        deadline = time.monotonic() + timeout
+        try:
+            for line in p.stdout:
+                yield line
+                if time.monotonic() > deadline:
+                    break
+        finally:
+            p.stdout.close()
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+
+    def read(self, path):
+        try:
+            with open(path, "r", errors="replace") as f:
+                return f.read()
+        except OSError:
+            return None
+
+    def listdir(self, path):
+        try:
+            return sorted(os.listdir(path))
+        except OSError:
+            return []
+
+    def realpath(self, path):
+        return os.path.realpath(path)
+
+    def mtime(self, path):
+        try:
+            return os.stat(path).st_mtime
+        except OSError:
+            return None
+
+    def statvfs(self, path):
+        v = os.statvfs(path)
+        return v.f_frsize, v.f_blocks, v.f_bfree, v.f_bavail
+
+    def which(self, name):
+        return shutil.which(name)
+
+
+# --------------------------------------------------------------------------- small helpers
+
+def jstr(v):
+    """Journal JSON values are a string, null, a list (repeated field) or a byte list."""
+    if v is None:
+        return ""
+    if isinstance(v, str):
+        return v
+    if isinstance(v, list):
+        if v and all(isinstance(x, int) for x in v):
+            return bytes(x & 255 for x in v).decode("utf-8", "replace")
+        return jstr(v[0]) if v else ""
+    return str(v)
+
+
+def to_int(v, default=0):
+    try:
+        return int(jstr(v) if not isinstance(v, (int, float)) else v)
+    except (TypeError, ValueError):
+        return default
+
+
+def matches(name, globs):
+    return any(fnmatch.fnmatchcase(name, g) for g in globs or [])
+
+
+def override(table, *names):
+    for pattern, value in (table or {}).items():
+        if any(n and fnmatch.fnmatchcase(n, pattern) for n in names):
+            return value
+    return None
+
+
+def fmt_bytes(n):
+    n = float(n)
+    for unit in ("B", "kB", "MB", "GB", "TB"):
+        if abs(n) < 1000 or unit == "TB":
+            if unit in ("B", "kB"):
+                return "%d %s" % (n, unit)
+            return ("%.0f %s" if abs(n) >= 100 else "%.1f %s") % (n, unit)
+        n /= 1000
+    return "%d B" % n
+
+
+def fmt_count(n):
+    return "{:,}".format(int(round(n))).replace(",", " ")
+
+
+def fmt_age(seconds):
+    seconds = max(0, int(seconds))
+    if seconds < 90:
+        return "%d s" % seconds
+    if seconds < 90 * 60:
+        return "%d min" % round(seconds / 60)
+    if seconds < 36 * HOUR:
+        return "%d h" % round(seconds / HOUR)
+    return "%d d" % round(seconds / DAY)
+
+
+def fmt_day(ts):
+    return time.strftime("%m-%d", time.localtime(ts))
+
+
+def fmt_dt(ts):
+    return time.strftime("%m-%d %H:%M", time.localtime(ts))
+
+
+def local_date(ts):
+    return time.strftime("%Y-%m-%d", time.localtime(ts))
+
+
+def local_midnight(ts):
+    t = time.localtime(ts)
+    return time.mktime((t.tm_year, t.tm_mon, t.tm_mday, 0, 0, 0, 0, 0, -1))
+
+
+def clip(text, n):
+    text = " ".join(str(text).split())
+    return text if len(text) <= n else text[: n - 1] + "…"
+
+
+# --------------------------------------------------------------------------- time series
+
+def series_add(samples, ts, value, now):
+    """Append a sample and thin the history: full detail for 26 h, hourly for 8 days, daily for 60."""
+    samples.append([int(ts), value])
+    out, last = [], None
+    for sts, v in samples:
+        age = now - sts
+        if age > 60 * DAY:
+            continue
+        if age > 8 * DAY:
+            bucket = ("d", sts // DAY)
+        elif age > 26 * HOUR:
+            bucket = ("h", sts // HOUR)
+        else:
+            bucket = ("x", sts)
+        if bucket != last:
+            out.append([sts, v])
+            last = bucket
+    samples[:] = out
+
+
+def series_at(samples, ts):
+    """Value at ts, linear between samples; clamped to the first/last sample."""
+    if not samples:
+        return 0
+    if ts <= samples[0][0]:
+        return samples[0][1]
+    for (t0, v0), (t1, v1) in zip(samples, samples[1:]):
+        if t0 <= ts <= t1:
+            if t1 == t0:
+                return v1
+            return v0 + (v1 - v0) * (ts - t0) / (t1 - t0)
+    return samples[-1][1]
+
+
+def series_span(samples, now, window):
+    """(start_ts, value_at_start) for the last `window` seconds, or as far back as history goes."""
+    if not samples:
+        return now, 0
+    start = max(samples[0][0], now - window)
+    return start, series_at(samples, start)
+
+
+# --------------------------------------------------------------------------- config + state
+
+def config_path():
+    if os.environ.get("SENTINEL_CONFIG"):
+        return os.environ["SENTINEL_CONFIG"]
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(base, "sentinel", "config.toml")
+
+
+def state_dir():
+    if os.environ.get("SENTINEL_STATE_DIR"):
+        return os.environ["SENTINEL_STATE_DIR"]
+    base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    return os.path.join(base, "sentinel")
+
+
+def merge_config(user):
+    cfg = json.loads(json.dumps(DEFAULTS))
+    warnings = []
+    for section, values in (user or {}).items():
+        if section not in cfg or not isinstance(values, dict):
+            warnings.append("unknown config section [%s]" % section)
+            continue
+        for key, value in values.items():
+            if key not in cfg[section]:
+                warnings.append("unknown config key %s.%s" % (section, key))
+                continue
+            cfg[section][key] = value
+    return cfg, warnings
+
+
+def load_config(path=None):
+    path = path or config_path()
+    user = {}
+    if tomllib and os.path.exists(path):
+        try:
+            with open(path, "rb") as f:
+                user = tomllib.load(f)
+        except (OSError, tomllib.TOMLDecodeError) as e:
+            print("sentinel: config %s ignored: %s" % (path, e), file=sys.stderr)
+    cfg, warnings = merge_config(user)
+    for w in warnings:
+        print("sentinel: %s" % w, file=sys.stderr)
+    return cfg
+
+
+def read_json(path, default):
+    try:
+        with open(path, "r") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, data, pretty=False):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        if pretty:
+            json.dump(data, f, indent=1, sort_keys=False)
+        else:
+            json.dump(data, f, separators=(",", ":"))
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+class Lock:
+    def __init__(self, directory, wait=30):
+        self.path = os.path.join(directory, "lock")
+        self.wait = wait
+        self.fd = None
+
+    def __enter__(self):
+        self.fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
+        deadline = time.monotonic() + self.wait
+        while True:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except OSError:
+                if time.monotonic() >= deadline:
+                    os.close(self.fd)
+                    self.fd = None
+                    raise TimeoutError("another sentinel is running")
+                time.sleep(0.2)
+
+    def __exit__(self, *exc):
+        if self.fd is not None:
+            fcntl.flock(self.fd, fcntl.LOCK_UN)
+            os.close(self.fd)
+
+
+def append_events(directory, events):
+    if not events:
+        return
+    path = os.path.join(directory, "events.jsonl")
+    with open(path, "a") as f:
+        for e in events:
+            f.write(json.dumps(e, separators=(",", ":")) + "\n")
+    try:
+        if os.path.getsize(path) > 2_000_000:
+            with open(path) as f:
+                lines = f.readlines()
+            with open(path + ".tmp", "w") as f:
+                f.writelines(lines[-3000:])
+            os.replace(path + ".tmp", path)
+    except OSError:
+        pass
+
+
+def read_events(directory, since=0):
+    out = []
+    try:
+        with open(os.path.join(directory, "events.jsonl")) as f:
+            for line in f:
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                if e.get("ts", 0) > since:
+                    out.append(e)
+    except OSError:
+        pass
+    return out
+
+
+# --------------------------------------------------------------------------- run context
+
+class Ctx:
+    def __init__(self, sysx, cfg, st, now, seeding):
+        self.sys = sysx
+        self.cfg = cfg
+        self.st = st
+        self.now = now
+        self.seeding = seeding
+        self.events = []
+        self.boot_id = (sysx.read("/proc/sys/kernel/random/boot_id") or "").strip()
+        up = (sysx.read("/proc/uptime") or "0").split()
+        try:
+            self.uptime = float(up[0])
+        except (ValueError, IndexError):
+            self.uptime = 0.0
+        self.boot_ts = now - self.uptime if self.uptime else now
+
+    def acked(self, key):
+        return key in self.st.get("acked", {})
+
+    def event(self, kind, level, key, title, detail="", **extra):
+        if self.acked(key):
+            return
+        e = {"ts": int(self.now), "kind": kind, "level": level, "key": key,
+             "title": title, "detail": detail}
+        e.update(extra)
+        self.events.append(e)
+
+    def latch(self, kind, key, active, level, title, detail=""):
+        """Track an on/off condition. Fires an event when it turns on and a reminder every
+        `renotify_days` while it stays on; forgets it once it has been off for a while."""
+        alarms = self.st.setdefault("alarms", {})
+        a = alarms.get(key)
+        if active:
+            if a is None:
+                alarms[key] = {"kind": kind, "level": level, "since": int(self.now),
+                               "last_true": int(self.now), "last_event": int(self.now),
+                               "active": True, "title": title, "detail": detail}
+                self.event(kind, level, key, title, detail)
+                return "new"
+            a.update(last_true=int(self.now), active=True, level=level, title=title, detail=detail)
+            remind = self.cfg["notify"].get("renotify_days") or 0
+            if remind and level != "info" and self.now - a.get("last_event", 0) >= remind * DAY:
+                a["last_event"] = int(self.now)
+                self.event(kind, level, key, title, detail + " (still there since %s)" % fmt_day(a["since"]),
+                           reminder=True)
+                return "reminder"
+            return None
+        if a is not None:
+            a["active"] = False
+            if self.now - a.get("last_true", 0) > CLEAR_AFTER.get(kind, DAY):
+                del alarms[key]
+                self.event(kind, "info", key, "cleared: " + a.get("title", key), cleared=True)
+                return "cleared"
+        return None
+
+
+# --------------------------------------------------------------------------- crashes
+
+def parse_trace(message):
+    """Frame lines of the first stack trace in a systemd-coredump message (the crashing thread)."""
+    lines, started = [], False
+    for line in message.splitlines():
+        if line.startswith("Stack trace of thread"):
+            if started:
+                break
+            started = True
+        elif started:
+            if line.startswith("#"):
+                lines.append(line.strip())
+            else:
+                break
+    return lines
+
+
+def norm_module(mod):
+    mod = re.sub(r" \(deleted\)$", "", mod.strip())  # the library was updated under the process
+    base = os.path.basename(mod) or mod
+    return re.sub(r"(\.so)[.\d]*$", r"\1", base)
+
+
+def norm_symbol(sym):
+    if sym.startswith("_R"):  # Rust v0 mangling: drop the per-build crate hash
+        sym = re.sub(r"Cs[0-9A-Za-z]+_", "C", sym)
+    sym = re.sub(r"17h[0-9a-f]{16}E$", "E", sym)  # legacy Rust mangling hash
+    return sym[:80]
+
+
+def frame_label(line):
+    m = FRAME_RE.match(line)
+    if not m:
+        return None
+    sym = m.group(1).strip()
+    mod = re.sub(r"\s+\+\s+0x[0-9a-fA-F]+$", "", m.group(2)).strip()
+    if sym and sym != "n/a":
+        return norm_symbol(sym)
+    if mod and mod != "n/a":
+        return norm_module(mod)
+    return "?"
+
+
+def signature_frames(trace, n):
+    """Top frames as stable labels: function name if known, else the module (no offsets, so a
+    library update does not make a new signature). Runs of the same label collapse to one."""
+    out = []
+    for line in trace[:16]:
+        label = frame_label(line)
+        if label and (not out or out[-1] != label):
+            out.append(label)
+        if len(out) >= n:
+            break
+    return out
+
+
+def norm_exe(exe):
+    exe = re.sub(r" \(deleted\)$", "", exe)
+    return re.sub(r"\d+(?:[._]\d+)+", "*", exe)
+
+
+def signature_id(exe, signal, frames):
+    name = os.path.basename(re.sub(r" \(deleted\)$", "", exe)) or "unknown"
+    name = re.sub(r"[^A-Za-z0-9_.+]", "_", name)[:24]
+    digest = hashlib.sha1("|".join([norm_exe(exe), signal] + frames).encode()).hexdigest()[:8]
+    short = signal[3:] if signal.startswith("SIG") else signal
+    return "%s-%s-%s" % (name, short, digest)
+
+
+def collect_crashes(ctx):
+    cfg = ctx.cfg["crashes"]
+    cs = ctx.st.setdefault("crashes", {"since_usec": 0, "signatures": {}})
+    since_usec = cs.get("since_usec", 0)
+    argv = ["journalctl", "-q", "--no-pager", "--all", "-o", "json",
+            "MESSAGE_ID=" + COREDUMP_MESSAGE_ID,
+            "--output-fields=COREDUMP_EXE,COREDUMP_COMM,COREDUMP_SIGNAL,COREDUMP_SIGNAL_NAME,"
+            "COREDUMP_PID,COREDUMP_UID,COREDUMP_UNIT,COREDUMP_USER_UNIT,MESSAGE"]
+    if since_usec:
+        argv.append("--since=@%d" % (since_usec // 1_000_000))
+    rc, out, err = ctx.sys.run(argv, timeout=60)
+    available = rc == 0
+    sigs = cs["signatures"]
+    repeats = {}
+    newest = since_usec
+    for line in out.splitlines() if available else []:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        ts_usec = to_int(row.get("__REALTIME_TIMESTAMP"))
+        if ts_usec <= since_usec:
+            continue
+        newest = max(newest, ts_usec)
+        exe = jstr(row.get("COREDUMP_EXE")) or jstr(row.get("COREDUMP_COMM")) or "unknown"
+        if matches(exe, cfg["ignore_exe"]):
+            continue
+        signal = jstr(row.get("COREDUMP_SIGNAL_NAME")) or "SIG%s" % (jstr(row.get("COREDUMP_SIGNAL")) or "?")
+        message = jstr(row.get("MESSAGE"))
+        trace = parse_trace(message)
+        frames = signature_frames(trace, int(cfg["frames"]))
+        sid = signature_id(exe, signal, frames)
+        ts = ts_usec // 1_000_000
+        sig = sigs.get(sid)
+        if sig is None:
+            sig = sigs[sid] = {"name": os.path.basename(exe) or exe, "exe": exe, "signal": signal,
+                               "frames": frames, "count": 0, "first_seen": ts, "last_seen": ts,
+                               "seeded": bool(ctx.seeding)}
+            sig["new_this_run"] = True
+        sig["count"] += 1
+        sig["first_seen"] = min(sig["first_seen"], ts)
+        sig["last_seen"] = max(sig["last_seen"], ts)
+        sig["exe"] = exe
+        sig["last_pid"] = to_int(row.get("COREDUMP_PID"))
+        sig["unit"] = jstr(row.get("COREDUMP_USER_UNIT")) or jstr(row.get("COREDUMP_UNIT"))
+        sig["core"] = "dumped core" in message
+        if trace:
+            sig["last_trace"] = [clip(t, 160) for t in trace[:12]]
+        repeats[sid] = repeats.get(sid, 0) + 1
+    cs["since_usec"] = newest
+
+    for sid, n in repeats.items():
+        sig = sigs[sid]
+        label = "%s %s" % (sig["name"], sig["signal"])
+        where = " ← ".join(sig["frames"]) or "no stack trace"
+        key = "crash:" + sid
+        if sig.pop("new_this_run", False):
+            if not ctx.seeding:
+                more = " (×%d already)" % n if n > 1 else ""
+                ctx.event("crash", "alarm", key, "New crash: %s%s" % (label, more),
+                          "%s · sentinel show %s" % (where, sid), signature=sid, count=n)
+        elif not sig.get("acked"):
+            ctx.event("crash", "info", key, "%s crashed again ×%d (%d total)" % (label, n, sig["count"]),
+                      where, signature=sid, count=n, repeat=True)
+    return crash_section(ctx.st, ctx.now, available, err)
+
+
+def crash_section(st, now, available=True, error=""):
+    sigs = st.get("crashes", {}).get("signatures", {})
+    acked = st.get("acked", {})
+    rows = []
+    for sid, sig in sigs.items():
+        is_acked = bool(sig.get("acked")) or ("crash:" + sid) in acked
+        rows.append({
+            "id": sid, "name": sig["name"], "exe": sig["exe"], "signal": sig["signal"],
+            "frames": sig.get("frames", []), "count": sig["count"],
+            "first_seen": sig["first_seen"], "last_seen": sig["last_seen"],
+            "new": (not sig.get("seeded")) and not is_acked and now - sig["first_seen"] < 7 * DAY,
+            "acked": is_acked, "ack_note": sig.get("ack_note", ""),
+            "unit": sig.get("unit", ""), "last_pid": sig.get("last_pid", 0),
+            "core": bool(sig.get("core")),
+        })
+    rows.sort(key=lambda r: (-r["last_seen"], r["id"]))
+    section = {
+        "available": available,
+        "dumps": sum(r["count"] for r in rows),
+        "signatures_total": len(rows),
+        "acked": sum(1 for r in rows if r["acked"]),
+        "dumps_24h_signatures": sum(1 for r in rows if now - r["last_seen"] < DAY),
+        "signatures": rows,
+    }
+    if not available and error:
+        section["error"] = clip(error, 200)
+    return section
+
+
+# --------------------------------------------------------------------------- units
+
+def collect_units(ctx):
+    cfg = ctx.cfg["units"]
+    us = ctx.st.setdefault("units", {"failed": {}})
+    prev = us.setdefault("failed", {})
+    available, failed = {}, []
+    for scope, extra in (("system", []), ("user", ["--user"])):
+        rc, out, _ = ctx.sys.run(["systemctl"] + extra + ["--failed", "--output=json", "--no-pager"], timeout=20)
+        try:
+            rows = json.loads(out) if rc == 0 and out.strip() else None
+        except ValueError:
+            rows = None
+        if rows is None and rc == 0 and not out.strip():
+            rows = []
+        available[scope] = rows is not None
+        if rows is None:
+            # Could not ask (no user bus, say): keep what we knew, announce nothing.
+            for key, info in prev.items():
+                if key.startswith(scope + ":"):
+                    failed.append({"unit": key.split(":", 1)[1], "scope": scope,
+                                   "since": info.get("since", 0), "description": info.get("description", "")})
+            continue
+        current = {}
+        for row in rows:
+            unit = row.get("unit", "")
+            if not unit or matches(unit, cfg["ignore"]):
+                continue
+            current[scope + ":" + unit] = row.get("description", "")
+        for key, description in current.items():
+            unit = key.split(":", 1)[1]
+            if key not in prev:
+                prev[key] = {"since": int(ctx.now), "description": description}
+                if not ctx.seeding:
+                    ctx.event("unit", "warn", "unit:" + key, "Unit failed: %s (%s)" % (unit, scope),
+                              clip(description, 120))
+            failed.append({"unit": unit, "scope": scope, "since": prev[key]["since"],
+                           "description": description})
+        for key in [k for k in prev if k.startswith(scope + ":") and k not in current]:
+            del prev[key]
+            ctx.event("unit", "info", "unit:" + key, "Unit recovered: %s (%s)" % (key.split(":", 1)[1], scope),
+                      cleared=True)
+    failed.sort(key=lambda r: (r["scope"], r["unit"]))
+    return {"available": available, "failed": failed}
+
+
+# --------------------------------------------------------------------------- journal floods
+
+def emitter_of(row):
+    user_unit = jstr(row.get("_SYSTEMD_USER_UNIT"))
+    unit = jstr(row.get("_SYSTEMD_UNIT"))
+    ident = jstr(row.get("SYSLOG_IDENTIFIER")) or jstr(row.get("_COMM"))
+    if user_unit.endswith(".service"):
+        return user_unit, "user-unit"
+    if unit.endswith(".service") and not unit.startswith("user@"):
+        return unit, "unit"
+    if ident:
+        return ident, "identifier"
+    return unit or user_unit or "unknown", "unit"
+
+
+def export_entries(lines, fields):
+    """Entries of `journalctl -o export` as dicts of the wanted fields (half the cost of JSON)."""
+    current, seen = {}, False
+    for line in lines:
+        if line == "\n" or not line:
+            if seen:
+                yield current
+            current, seen = {}, False
+            continue
+        seen = True
+        if line.startswith("__"):
+            continue
+        key, sep, value = line.partition("=")
+        if sep and key in fields:
+            current[key] = value.rstrip("\n")
+    if seen:
+        yield current
+
+
+FLOOD_FIELDS = ("_SYSTEMD_UNIT", "_SYSTEMD_USER_UNIT", "SYSLOG_IDENTIFIER", "_COMM")
+MATCH_FIELD = {"user-unit": "_SYSTEMD_USER_UNIT", "unit": "_SYSTEMD_UNIT", "identifier": "SYSLOG_IDENTIFIER"}
+
+
+def collect_journal(ctx):
+    cfg = ctx.cfg["journal"]
+    js = ctx.st.setdefault("journal", {})
+    threshold = float(cfg["warn_lines_per_hour"])
+    last = js.get("since")
+    since = max(last, ctx.now - HOUR) if last else ctx.now - 900
+    since = max(since, ctx.boot_ts)
+    window = ctx.now - since
+    if window < 600 and js.get("last"):
+        # Too short to call a rate: keep the previous reading, count these lines next time.
+        section = dict(js["last"])
+        section["fresh"] = False
+        for row in section.get("flagged", []):
+            ctx.latch("journal", "journal:" + row["emitter"], True, "warn",
+                      "Journal flood: %s" % row["emitter"], row.get("detail", ""))
+        return section
+    if window < 120:
+        return {"available": True, "fresh": False, "window_s": 0, "total_lines": 0,
+                "threshold_lines_per_hour": threshold, "top": [], "flagged": []}
+
+    argv = ["journalctl", "-q", "--no-pager", "-o", "export", "--since=@%d" % int(since),
+            "--output-fields=" + ",".join(FLOOD_FIELDS)]
+    counts, total, cap = {}, 0, int(cfg["max_lines"])
+    lines = ctx.sys.run_lines(argv)
+    for row in export_entries(lines, FLOOD_FIELDS):
+        key = emitter_of(row)
+        counts[key] = counts.get(key, 0) + 1
+        total += 1
+        if total >= cap:
+            break  # a flood this size is flagged either way; stop paying for it
+    if hasattr(lines, "close"):
+        lines.close()
+    truncated = total >= cap
+    hours = window / HOUR
+    today = local_date(ctx.now)
+    days = js.setdefault("days", {})
+    day = days.setdefault(today, {})
+    ranked = sorted(counts.items(), key=lambda kv: -kv[1])
+    for (name, _source), n in ranked[:30]:
+        day[name] = day.get(name, 0) + n
+    if len(day) > 60:
+        for name in sorted(day, key=day.get)[: len(day) - 40]:
+            del day[name]
+    for d in sorted(days)[:-8]:
+        del days[d]
+    yesterday = days.get(local_date(ctx.now - DAY), {})
+
+    top, flagged, flagged_names = [], [], set()
+    for (name, source), n in ranked:
+        rate = n / hours
+        is_flagged = rate >= threshold and not matches(name, cfg["ignore"])
+        if not is_flagged and len(top) >= int(cfg["top"]):
+            continue
+        row = {"emitter": name, "source": source, "lines": n, "lines_per_hour": round(rate),
+               "lines_today": day.get(name, n), "lines_yesterday": yesterday.get(name, 0),
+               "flagged": is_flagged, "acked": ctx.acked("journal:" + name)}
+        if is_flagged:
+            rc, out, _ = ctx.sys.run(["journalctl", "-q", "--no-pager", "-n", "1", "-o", "cat",
+                                      "--since=@%d" % int(since), "%s=%s" % (MATCH_FIELD[source], name)],
+                                     timeout=20)
+            row["sample"] = clip(out.strip().splitlines()[-1], 200) if rc == 0 and out.strip() else ""
+            row["detail"] = "%s lines/h (limit %s)%s" % (
+                fmt_count(rate), fmt_count(threshold), ': "%s"' % clip(row["sample"], 110) if row["sample"] else "")
+            flagged.append(row)
+            flagged_names.add(name)
+        if len(top) < int(cfg["top"]) or is_flagged:
+            top.append(row)
+    for row in flagged:
+        ctx.latch("journal", "journal:" + row["emitter"], True, "warn",
+                  "Journal flood: %s" % row["emitter"], row["detail"])
+    for key in [k for k, a in ctx.st.get("alarms", {}).items() if a.get("kind") == "journal"]:
+        if key.split(":", 1)[1] not in flagged_names:
+            ctx.latch("journal", key, False, "warn", "")
+    section = {"available": True, "fresh": True, "since": int(since), "until": int(ctx.now),
+               "window_s": int(window), "total_lines": total, "truncated": truncated,
+               "threshold_lines_per_hour": threshold, "top": top, "flagged": flagged}
+    js["since"] = int(ctx.now)
+    js["last"] = section
+    return section
+
+
+# --------------------------------------------------------------------------- disks
+
+def parse_diskstats(text):
+    """name -> sectors written (512-byte units, whatever the device's block size)."""
+    out = {}
+    for line in (text or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 10:
+            try:
+                out[parts[2]] = int(parts[9])
+            except ValueError:
+                pass
+    return out
+
+
+def device_ids(sysx):
+    """kernel name -> stable id from /dev/disk/by-id (names like sda can swap between boots)."""
+    best = {}
+    for link in sysx.listdir("/dev/disk/by-id"):
+        target = os.path.basename(sysx.realpath("/dev/disk/by-id/" + link))
+        if not target or re.search(r"-part\d+$", link):
+            continue
+        rank = (link.startswith(("wwn-", "nvme-eui.", "nvme-nvme.", "scsi-", "dm-", "md-", "lvm-")), len(link), link)
+        if target not in best or rank < best[target][0]:
+            best[target] = (rank, link)
+    return {name: link for name, (_rank, link) in best.items()}
+
+
+def parse_mounts(text):
+    """[(source, mountpoint, fstype)] for local filesystems on real block devices, one per source."""
+    seen = {}
+    for line in (text or "").splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        source, mountpoint, fstype = parts[0], parts[1], parts[2]
+        if fstype not in LOCAL_FS or not source.startswith("/dev/"):
+            continue
+        mountpoint = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), mountpoint)
+        if source not in seen or len(mountpoint) < len(seen[source][1]):
+            seen[source] = (source, mountpoint, fstype)
+    return sorted(seen.values(), key=lambda r: r[1])
+
+
+def parse_smart(doc):
+    """Boil a `smartctl -j` document down to the few numbers worth watching."""
+    messages = " ".join(m.get("string", "") for m in doc.get("smartctl", {}).get("messages", []))
+    if "Permission denied" in messages or "requires root" in messages.lower():
+        return {"available": False, "reason": "smartctl needs root"}
+    if "STANDBY" in messages or "SLEEP" in messages:
+        return {"available": False, "reason": "disk asleep", "asleep": True}
+    has_data = any(k in doc for k in ("smart_status", "nvme_smart_health_information_log", "ata_smart_attributes"))
+    if not has_data:
+        return {"available": False, "reason": clip(messages, 100) or "no SMART data"}
+    attrs, problems = {}, []
+    passed = doc.get("smart_status", {}).get("passed")
+    if passed is False:
+        problems.append("SMART overall health FAILED")
+    temp = doc.get("temperature", {}).get("current")
+    if temp is not None:
+        attrs["temperature_c"] = temp
+    hours = doc.get("power_on_time", {}).get("hours")
+    if hours is not None:
+        attrs["power_on_hours"] = hours
+    nv = doc.get("nvme_smart_health_information_log")
+    if nv:
+        attrs["wear_percent"] = nv.get("percentage_used")
+        attrs["available_spare"] = nv.get("available_spare")
+        attrs["media_errors"] = nv.get("media_errors", 0)
+        attrs["critical_warning"] = nv.get("critical_warning", 0)
+        if nv.get("data_units_written") is not None:
+            attrs["lifetime_written_bytes"] = nv["data_units_written"] * 512000
+        if attrs["critical_warning"]:
+            problems.append("NVMe critical warning 0x%x" % attrs["critical_warning"])
+        if attrs["media_errors"]:
+            problems.append("%d media errors" % attrs["media_errors"])
+        spare, limit = nv.get("available_spare"), nv.get("available_spare_threshold")
+        if spare is not None and limit is not None and spare <= limit:
+            problems.append("spare blocks at %d %% (limit %d %%)" % (spare, limit))
+        if (nv.get("percentage_used") or 0) >= 90:
+            problems.append("wear at %d %% of rated life" % nv["percentage_used"])
+    names = {5: "reallocated", 187: "reported_uncorrect", 197: "pending", 198: "offline_uncorrectable",
+             199: "crc_errors"}
+    for row in doc.get("ata_smart_attributes", {}).get("table", []):
+        ident = row.get("id")
+        raw = row.get("raw", {}).get("value", 0)
+        if ident in names:
+            attrs[names[ident]] = raw
+            if raw and ident != 199:
+                problems.append("%s %d" % (names[ident].replace("_", " "), raw))
+        if ident in (177, 231, 233) and "wear_percent" not in attrs and row.get("value") is not None:
+            attrs["wear_percent"] = max(0, 100 - int(row["value"]))
+        if "now" in str(row.get("when_failed", "")).lower():
+            problems.append("attribute %s is failing now" % row.get("name", ident))
+    return {"available": True, "passed": passed, "problems": problems, "attrs": attrs,
+            "model": doc.get("model_name", ""), "serial": doc.get("serial_number", "")}
+
+
+GROWTH_COUNTERS = ("reallocated", "pending", "offline_uncorrectable", "reported_uncorrect",
+                   "media_errors", "crc_errors")
+SMARTCTL = ["smartctl", "-j", "-n", "standby", "-H", "-A", "-i"]
+
+
+def read_smart(ctx, name, dev, direct_ok):
+    """SMART for one device: the root helper's dump if fresh, else smartctl directly (rarely)."""
+    cfg = ctx.cfg["disks"]
+    prev = dev.get("smart") or {}
+    path = os.path.join(cfg["smart_dir"], name + ".json")
+    mtime = ctx.sys.mtime(path)
+    if mtime and ctx.now - mtime < 2 * DAY:
+        if prev.get("source") == "helper" and prev.get("checked") == int(mtime):
+            return prev, direct_ok
+        try:
+            parsed = parse_smart(json.loads(ctx.sys.read(path) or ""))
+        except ValueError:
+            parsed = {"available": False, "reason": "unreadable helper dump"}
+        if parsed.get("asleep") and prev.get("available"):
+            return prev, direct_ok
+        parsed.update(source="helper", checked=int(mtime))
+        return parsed, direct_ok
+    if prev and ctx.now - prev.get("checked", 0) < float(cfg["smart_interval_hours"]) * HOUR:
+        return prev, direct_ok
+    if not direct_ok:
+        return {"available": False, "reason": direct_ok_reason(ctx), "source": "direct",
+                "checked": int(ctx.now)}, direct_ok
+    rc, out, _ = ctx.sys.run(SMARTCTL + ["/dev/" + name], timeout=30)
+    if rc == 127:
+        ctx.smart_reason = "smartctl not installed"
+        return {"available": False, "reason": ctx.smart_reason, "source": "direct",
+                "checked": int(ctx.now)}, False
+    try:
+        parsed = parse_smart(json.loads(out))
+    except ValueError:
+        parsed = {"available": False, "reason": "smartctl gave no JSON"}
+    if parsed.get("asleep") and prev.get("available"):
+        return prev, direct_ok
+    parsed.update(source="direct", checked=int(ctx.now))
+    if parsed.get("reason") == "smartctl needs root":
+        ctx.smart_reason = parsed["reason"]
+        direct_ok = False
+    return parsed, direct_ok
+
+
+def direct_ok_reason(ctx):
+    return getattr(ctx, "smart_reason", "smartctl unavailable")
+
+
+def collect_disks(ctx):
+    cfg = ctx.cfg["disks"]
+    ds = ctx.st.setdefault("disks", {"devices": {}, "mounts": {}})
+    devs, mounts = ds.setdefault("devices", {}), ds.setdefault("mounts", {})
+    now = ctx.now
+    stats = parse_diskstats(ctx.sys.read("/proc/diskstats"))
+    ids = device_ids(ctx.sys)
+    names = [n for n in ctx.sys.listdir("/sys/block") if n in stats and not matches(n, cfg["ignore_devices"])]
+    device_rows, direct_ok = [], True
+    smart_unavailable = []
+    for name in names:
+        dev_id = ids.get(name, name)
+        if matches(dev_id, cfg["ignore_devices"]):
+            continue
+        dev = devs.setdefault(dev_id, {"total": 0, "samples": []})
+        sectors = stats[name]
+        if "last_sectors" not in dev:
+            # First sight: everything since boot counts, spread evenly over the uptime.
+            dev["total"] = sectors * 512
+            dev["samples"] = [[int(ctx.boot_ts), 0]] if ctx.boot_ts < now - 60 else []
+        elif dev.get("boot_id") != ctx.boot_id or sectors < dev["last_sectors"]:
+            dev["total"] += sectors * 512  # reboot or counter reset: the counter restarted at 0
+        else:
+            dev["total"] += (sectors - dev["last_sectors"]) * 512
+        dev.update(last_sectors=sectors, boot_id=ctx.boot_id, name=name, seen=int(now))
+        series_add(dev["samples"], now, dev["total"], now)
+        samples = dev["samples"]
+        total = dev["total"]
+        t24, v24 = series_span(samples, now, DAY)
+        t7, v7 = series_span(samples, now, 7 * DAY)
+        coverage = now - samples[0][0]
+        written_24h = total - v24
+        per_day_7d = (total - v7) / ((now - t7) / DAY) if now - t7 >= HOUR else None
+        midnight = local_midnight(now)
+        day_map = {}
+        for i in range(7):
+            start, end = midnight - i * DAY, min(now, midnight - (i - 1) * DAY)
+            if end <= samples[0][0]:
+                break
+            day_map[local_date(start + 1)] = int(series_at(samples, end) - series_at(samples, start))
+        rotational = (ctx.sys.read("/sys/block/%s/queue/rotational" % name) or "0").strip() == "1"
+        removable = (ctx.sys.read("/sys/block/%s/removable" % name) or "0").strip() == "1"
+        model = " ".join((ctx.sys.read("/sys/block/%s/device/model" % name) or "").split())
+        size = to_int((ctx.sys.read("/sys/block/%s/size" % name) or "0").strip()) * 512
+        limit_gb = override(cfg["write_warn_overrides"], name, dev_id)
+        if limit_gb is None:
+            limit_gb = None if rotational else cfg["write_warn_gb_per_day"]
+        limit = float(limit_gb) * 1e9 if limit_gb else None
+        key = "disk_write:" + dev_id
+        flagged = bool(limit and written_24h >= limit)
+        if flagged:
+            basis = "24 h" if coverage >= DAY else "%s (all the history there is)" % fmt_age(coverage)
+            ctx.latch("disk_write", key, True, "alarm", "Heavy writes: %s" % name,
+                      "%s written in %s (limit %s/day)%s" % (
+                          fmt_bytes(written_24h), basis, fmt_bytes(limit), ", %s" % model if model else ""))
+        else:
+            ctx.latch("disk_write", key, False, "alarm", "")
+
+        row = {"id": dev_id, "name": name, "model": model, "size_bytes": size, "rotational": rotational,
+               "removable": removable, "written_24h_bytes": int(written_24h),
+               "written_per_day_7d_bytes": int(per_day_7d) if per_day_7d is not None else None,
+               "written_by_day": day_map, "written_total_tracked_bytes": int(total),
+               "history_s": int(coverage), "write_limit_bytes_per_day": int(limit) if limit else None,
+               "write_flagged": flagged, "acked": ctx.acked(key)}
+
+        if cfg["smart"] and not removable:
+            prev = dev.get("smart") or {}
+            smart, direct_ok = read_smart(ctx, name, dev, direct_ok)
+            dev["smart"] = smart
+            skey = "smart:" + dev_id
+            if smart.get("available"):
+                problems = smart.get("problems", [])
+                grown = []
+                old = prev.get("attrs") or {}
+                for counter in GROWTH_COUNTERS:
+                    a, b = old.get(counter), smart.get("attrs", {}).get(counter)
+                    if a is not None and b is not None and b > a:
+                        grown.append("%s %d → %d" % (counter.replace("_", " "), a, b))
+                state = ctx.latch("smart", skey, bool(problems), "alarm", "SMART trouble: %s" % name,
+                                  "; ".join(problems) + (" (%s)" % model if model else ""))
+                if grown and state != "new" and not ctx.seeding:
+                    ctx.event("smart", "alarm", skey, "SMART getting worse: %s" % name,
+                              "; ".join(grown) + (" (%s)" % model if model else ""), growth=True)
+            else:
+                ctx.latch("smart", skey, False, "alarm", "")
+                if not smart.get("asleep"):
+                    smart_unavailable.append((name, smart.get("reason", "")))
+            row["smart"] = {"available": bool(smart.get("available")), "reason": smart.get("reason", ""),
+                            "source": smart.get("source", ""), "checked": smart.get("checked", 0),
+                            "passed": smart.get("passed"), "problems": smart.get("problems", []),
+                            "attrs": smart.get("attrs", {})}
+        device_rows.append(row)
+    for dev_id in [d for d, v in devs.items() if now - v.get("seen", now) > 60 * DAY]:
+        del devs[dev_id]
+
+    smart_note = ""
+    if cfg["smart"] and smart_unavailable:
+        reasons = sorted({r for _n, r in smart_unavailable})
+        if "smartctl not installed" in reasons:
+            smart_note = "SMART unavailable: install smartmontools and enable smartd"
+        elif "smartctl needs root" in reasons:
+            smart_note = "SMART unavailable: smartctl needs root, install the root helper (README: SMART)"
+        else:
+            smart_note = "SMART unavailable on %s: %s" % (
+                ", ".join(n for n, _r in smart_unavailable), "; ".join(reasons))
+        notes = ctx.st.setdefault("notes", {})
+        if notes.get("smart") != smart_note:
+            notes["smart"] = smart_note
+            if not ctx.seeding:
+                ctx.event("smart", "info", "smart:unavailable", smart_note, once=True)
+    else:
+        ctx.st.setdefault("notes", {}).pop("smart", None)
+
+    mount_rows = []
+    for source, mountpoint, fstype in parse_mounts(ctx.sys.read("/proc/mounts")):
+        if matches(mountpoint, cfg["ignore_mounts"]):
+            continue
+        try:
+            frsize, blocks, bfree, bavail = ctx.sys.statvfs(mountpoint)
+        except OSError:
+            continue
+        if not blocks:
+            continue
+        used, avail = (blocks - bfree) * frsize, bavail * frsize
+        percent = 100.0 * used / (used + avail) if used + avail else 0.0
+        m = mounts.setdefault(mountpoint, {"samples": []})
+        m["seen"] = int(now)
+        series_add(m["samples"], now, used, now)
+        start, used_then = series_span(m["samples"], now, 7 * DAY)
+        span = now - start
+        rate = (used - used_then) / span * DAY if span >= 6 * HOUR else None
+        days_left = avail / rate if rate and rate > 0 else None
+        ov = override(cfg["fill_overrides"], mountpoint) or {}
+        warn_days = ov.get("days", cfg["fill_warn_days"])
+        warn_percent = ov.get("percent", cfg["fill_warn_percent"])
+        reasons = []
+        if warn_percent and percent >= warn_percent:
+            reasons.append("%.0f %% full (%s free)" % (percent, fmt_bytes(avail)))
+        if warn_days and days_left is not None and days_left <= warn_days and span >= DAY:
+            reasons.append("full in ~%.0f days at the %s rate (+%s/day)" % (
+                days_left, "7-day" if span >= 6.5 * DAY else "%.1f-day" % (span / DAY), fmt_bytes(rate)))
+        key = "disk_fill:" + mountpoint
+        ctx.latch("disk_fill", key, bool(reasons), "alarm", "Disk filling: %s" % mountpoint, "; ".join(reasons))
+        parent = os.path.basename(os.path.dirname(ctx.sys.realpath("/sys/class/block/" + os.path.basename(source))))
+        mount_rows.append({
+            "mount": mountpoint, "source": source, "fstype": fstype,
+            "device": parent if parent in stats else "",
+            "size_bytes": blocks * frsize, "used_bytes": used, "avail_bytes": avail,
+            "used_percent": round(percent, 1),
+            "growth_bytes_per_day": int(rate) if rate is not None else None,
+            "growth_basis_days": round(span / DAY, 2),
+            "days_to_full": round(days_left, 1) if days_left is not None else None,
+            "flagged": bool(reasons), "acked": ctx.acked(key),
+        })
+    for mp in [k for k, v in mounts.items() if now - v.get("seen", now) > 60 * DAY]:
+        del mounts[mp]
+    seen_mounts = {r["mount"] for r in mount_rows}
+    for key in [k for k, a in ctx.st.get("alarms", {}).items() if a.get("kind") == "disk_fill"]:
+        if key.split(":", 1)[1] not in seen_mounts:
+            ctx.latch("disk_fill", key, False, "alarm", "")
+    return {"devices": device_rows, "mounts": mount_rows, "smart_note": smart_note}
+
+
+# --------------------------------------------------------------------------- kernel log
+
+def collect_kernel(ctx):
+    cfg = ctx.cfg["kernel"]
+    ks = ctx.st.setdefault("kernel", {"since_usec": 0, "io": {}, "other": {}})
+    io, other = ks.setdefault("io", {}), ks.setdefault("other", {})
+    since_usec = ks.get("since_usec") or int((ctx.now - 7 * DAY) * 1_000_000)
+    io_re = re.compile("|".join("(?:%s)" % p for p in IO_PATTERNS + list(cfg["io_patterns"])), re.I)
+    argv = ["journalctl", "-q", "--no-pager", "-o", "json", "-p", "err",
+            "--since=@%d" % (since_usec // 1_000_000),
+            "--output-fields=MESSAGE,SYSLOG_IDENTIFIER",
+            "_TRANSPORT=kernel", "SYSLOG_IDENTIFIER=kernel", "+", "SYSLOG_IDENTIFIER=smartd"]
+    rc, out, err = ctx.sys.run(argv, timeout=60)
+    available = rc == 0
+    newest = since_usec
+    new_io, new_other, new_notable = {}, {}, {}
+    notable_res = [(name, re.compile(rx, re.I)) for name, rx in NOTABLE_PATTERNS]
+    for line in out.splitlines() if available else []:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        ts_usec = to_int(row.get("__REALTIME_TIMESTAMP"))
+        if ts_usec <= since_usec:
+            continue
+        newest = max(newest, ts_usec)
+        ts = ts_usec // 1_000_000
+        message = " ".join(jstr(row.get("MESSAGE")).split())
+        if not message:
+            continue
+        from_smartd = jstr(row.get("SYSLOG_IDENTIFIER")) == "smartd"
+        notable = next((name for name, rx in notable_res if rx.search(message)), None)
+        if notable:
+            bucket, group, fresh = other, notable, new_notable
+        elif from_smartd or io_re.search(message):
+            m = DEVICE_RE.search(message)
+            bucket, group = io, (m.group(1) if m else "kernel")
+            fresh = new_io
+        else:
+            bucket, group = other, re.sub(r"[:\[].*$", "", message.split()[0])[:32] or "kernel"
+            fresh = new_other
+        entry = bucket.setdefault(group, {"count": 0, "first": ts, "last": ts, "sample": ""})
+        entry["count"] += 1
+        entry["last"] = max(entry["last"], ts)
+        entry["sample"] = clip(message, 200)
+        fresh[group] = fresh.get(group, 0) + 1
+    ks["since_usec"] = newest
+
+    for bucket in (io, other):
+        for group in [g for g, e in bucket.items() if ctx.now - e["last"] > 7 * DAY]:
+            del bucket[group]
+    for group, n in new_io.items():
+        e = io[group]
+        key = "io:" + group
+        title = "I/O errors: %s" % group
+        detail = "%d in the kernel log, latest: %s" % (e["count"], clip(e["sample"], 140))
+        if ctx.latch("io", key, True, "alarm", title, detail) is None and not ctx.seeding:
+            ctx.event("io", "alarm", key, "More I/O errors: %s" % group,
+                      "+%d (%d this week), latest: %s" % (n, e["count"], clip(e["sample"], 140)), growth=True)
+    for group, n in new_notable.items():  # the rest of the kernel's complaints are only listed
+        e = other[group]
+        ctx.latch("kernel", "kernel:" + group, True, "warn", "Kernel errors: %s" % group,
+                  "%d this week, latest: %s" % (e["count"], clip(e["sample"], 140)))
+    for key, a in list(ctx.st.get("alarms", {}).items()):
+        group = key.split(":", 1)[1]
+        if a.get("kind") == "io" and group not in new_io:
+            ctx.latch("io", key, False, "alarm", "")
+        elif a.get("kind") == "kernel" and group not in new_notable:
+            ctx.latch("kernel", key, False, "warn", "")
+
+    def rows(bucket):
+        notable_names = {name for name, _rx in NOTABLE_PATTERNS}
+        out_rows = [{"source": g, "count": e["count"], "first": e["first"], "last": e["last"],
+                     "sample": e["sample"], "notable": g in notable_names} for g, e in bucket.items()]
+        return sorted(out_rows, key=lambda r: -r["last"])
+
+    section = {"available": available, "window_days": 7, "io_errors": rows(io), "other_errors": rows(other)}
+    if not available and err:
+        section["error"] = clip(err, 200)
+    return section
+
+
+# --------------------------------------------------------------------------- thermals
+
+def collect_thermals(ctx):
+    cfg = ctx.cfg["thermals"]
+    ts = ctx.st.setdefault("thermals", {})
+    today = local_date(ctx.now)
+    sensors, seen = [], {}
+    base = "/sys/class/hwmon"
+    for hw in ctx.sys.listdir(base):
+        chip = (ctx.sys.read("%s/%s/name" % (base, hw)) or "").strip()
+        if not chip:
+            continue
+        for fname in ctx.sys.listdir("%s/%s" % (base, hw)):
+            m = re.match(r"^(temp\d+)_input$", fname)
+            if not m:
+                continue
+            stem = m.group(1)
+            raw = ctx.sys.read("%s/%s/%s" % (base, hw, fname))
+            try:
+                value = int(raw.strip()) / 1000.0
+            except (AttributeError, ValueError):
+                continue
+            if value <= 0 or value >= 150:
+                continue  # unconnected or bogus input
+            label = (ctx.sys.read("%s/%s/%s_label" % (base, hw, stem)) or stem).strip()
+            key = "%s/%s" % (chip, label)
+            seen[key] = seen.get(key, 0) + 1
+            if seen[key] > 1:
+                key = "%s#%d" % (key, seen[key])
+            if matches(key, cfg["ignore"]):
+                continue
+            limit = override(cfg["warn_overrides"], key)
+            if limit is None:
+                limit = float(cfg["warn_c"])
+                try:
+                    crit = int((ctx.sys.read("%s/%s/%s_crit" % (base, hw, stem)) or "").strip()) / 1000.0
+                    if 30 < crit < 150:
+                        limit = min(limit, crit - 5)
+                except ValueError:
+                    pass
+            hist = ts.setdefault(key, {})
+            hist[today] = max(hist.get(today, value), value)
+            for d in sorted(hist)[:-8]:
+                del hist[d]
+            flagged = bool(limit) and value >= float(limit)
+            tkey = "thermal:" + key
+            ctx.latch("thermal", tkey, flagged, "warn", "Running hot: %s" % key,
+                      "%.0f °C (limit %.0f °C)" % (value, float(limit or 0)))
+            sensors.append({"sensor": key, "chip": chip, "label": label, "current_c": round(value, 1),
+                            "max_today_c": round(hist[today], 1), "max_7d_c": round(max(hist.values()), 1),
+                            "limit_c": float(limit) if limit else None, "flagged": flagged,
+                            "acked": ctx.acked(tkey)})
+    live = {s["sensor"] for s in sensors}
+    for key in [k for k in ts if k not in live]:
+        del ts[key]
+    for key in [k for k, a in ctx.st.get("alarms", {}).items() if a.get("kind") == "thermal"]:
+        if key.split(":", 1)[1] not in live:
+            ctx.latch("thermal", key, False, "warn", "")
+    return {"enabled": True, "sensors": sensors}
+
+
+COLLECTORS = [
+    ("crashes", collect_crashes),
+    ("units", collect_units),
+    ("journal", collect_journal),
+    ("disks", collect_disks),
+    ("kernel", collect_kernel),
+    ("thermals", collect_thermals),
+]
+
+
+# --------------------------------------------------------------------------- status assembly
+
+def build_problems(st, status, now):
+    """What is wrong right now, most serious first. Acked entries stay listed but do not count."""
+    acked = st.get("acked", {})
+    problems = []
+    for sig in status.get("crashes", {}).get("signatures", []):
+        if sig.get("new"):
+            fresh = now - sig["first_seen"] < DAY
+            problems.append({"kind": "crash", "level": "alarm" if fresh else "warn", "key": "crash:" + sig["id"],
+                             "title": "New crash: %s %s ×%d" % (sig["name"], sig["signal"], sig["count"]),
+                             "detail": " ← ".join(sig["frames"]) or "no stack trace",
+                             "since": sig["first_seen"], "acked": False})
+    for unit in status.get("units", {}).get("failed", []):
+        key = "unit:%s:%s" % (unit["scope"], unit["unit"])
+        problems.append({"kind": "unit", "level": "warn", "key": key,
+                         "title": "Unit failed: %s (%s)" % (unit["unit"], unit["scope"]),
+                         "detail": unit.get("description", ""), "since": unit.get("since", 0),
+                         "acked": key in acked})
+    for key, a in st.get("alarms", {}).items():
+        recent = now - a.get("last_true", 0) < STICKY.get(a.get("kind"), 0)
+        if a.get("level") == "info" or not (a.get("active") or recent):
+            continue
+        problems.append({"kind": a.get("kind", ""), "level": a.get("level", "warn"), "key": key,
+                         "title": a.get("title", key), "detail": a.get("detail", ""),
+                         "since": a.get("since", 0), "last_seen": a.get("last_true", 0),
+                         "acked": key in acked})
+    order = {"alarm": 0, "warn": 1, "info": 2}
+    problems.sort(key=lambda p: (p["acked"], order.get(p["level"], 3), -p.get("since", 0), p["key"]))
+    return problems
+
+
+def finalize_status(st, status, now):
+    status["problems"] = build_problems(st, status, now)
+    live = [p for p in status["problems"] if not p["acked"]]
+    alarms = sum(1 for p in live if p["level"] == "alarm")
+    warnings = sum(1 for p in live if p["level"] == "warn")
+    level = "alarm" if alarms else "warn" if warnings else "ok"
+    if level == "ok":
+        headline = "all quiet"
+    else:
+        headline = live[0]["title"] + (" (+%d more)" % (len(live) - 1) if len(live) > 1 else "")
+    status["summary"] = {"level": level, "alarms": alarms, "warnings": warnings, "headline": headline}
+    status["digest"] = {"last": st.get("digest", {}).get("last", 0)}
+    return status
+
+
+def seed_summary(host, status, st, now):
+    """One message for the first run instead of one per historical finding."""
+    lines = []
+    cr = status.get("crashes", {})
+    sigs = cr.get("signatures", [])
+    if sigs:
+        first = min(s["first_seen"] for s in sigs)
+        by_name = {}
+        for s in sigs:
+            label = "%s %s" % (s["name"], s["signal"].replace("SIG", ""))
+            by_name[label] = by_name.get(label, 0) + s["count"]
+        top = sorted(by_name.items(), key=lambda kv: -kv[1])[:6]
+        lines.append("Crash history: %d dumps in %d signatures since %s. Most frequent: %s." % (
+            cr["dumps"], len(sigs), fmt_day(first), ", ".join("%s ×%d" % kv for kv in top)))
+        recent = []
+        for s in sorted(sigs, key=lambda s: -s["last_seen"]):
+            if now - s["last_seen"] < 7 * DAY and s["name"] not in recent:
+                recent.append(s["name"])
+        if recent:
+            lines.append("Crashed in the last 7 days: %s%s." % (
+                ", ".join(recent[:10]), " and %d more" % (len(recent) - 10) if len(recent) > 10 else ""))
+    else:
+        lines.append("Crash history: none on record.")
+    failed = status.get("units", {}).get("failed", [])
+    lines.append("Failed units: %s." % (", ".join("%s (%s)" % (u["unit"], u["scope"]) for u in failed) or "none"))
+    flagged = status.get("journal", {}).get("flagged", [])
+    if flagged:
+        lines.append("Journal floods: %s." % ", ".join(
+            "%s %s lines/h" % (r["emitter"], fmt_count(r["lines_per_hour"])) for r in flagged))
+    disks = status.get("disks", {})
+    for d in disks.get("devices", []):
+        if d["written_24h_bytes"] > 0 or d.get("write_flagged"):
+            lines.append("%s%s: %s written per day since boot%s." % (
+                d["name"], " (%s)" % d["model"] if d["model"] else "", fmt_bytes(
+                    d["written_per_day_7d_bytes"] if d["written_per_day_7d_bytes"] is not None else d["written_24h_bytes"]),
+                " (over the limit)" if d.get("write_flagged") else ""))
+    full = ["%s %.0f %%" % (m["mount"], m["used_percent"]) for m in disks.get("mounts", [])]
+    if full:
+        lines.append("Mounts: %s." % ", ".join(full))
+    for p in status.get("problems", []):
+        if p["kind"] in ("disk_fill", "smart", "io", "thermal", "kernel"):
+            lines.append("%s: %s." % (p["title"], p["detail"]))
+    if disks.get("smart_note"):
+        lines.append(disks["smart_note"] + ".")
+    lines.append("Everything above is now the baseline: only new trouble notifies. `sentinel status` shows it all.")
+    return {"ts": int(now), "kind": "seed", "level": "info", "key": "seed",
+            "title": "sentinel is watching %s" % host, "detail": "\n".join(lines)}
+
+
+# --------------------------------------------------------------------------- notifications
+
+def deliver(sysx, cfg, title, body, urgency="normal"):
+    """Send one message through the configured channels. True if any channel took it."""
+    ncfg = cfg["notify"]
+    command = (ncfg.get("command") or "").strip()
+    desktop = ncfg.get("desktop", "auto")
+    if desktop == "auto":
+        desktop = not command
+    tried = ok = False
+    if desktop:
+        tried = True
+        icon = "dialog-error" if urgency == "critical" else "dialog-information"
+        rc, _, _ = sysx.run(["notify-send", "-a", "sentinel", "-u", urgency, "-i", icon,
+                             title, html.escape(body, quote=False)], timeout=15)
+        ok = ok or rc == 0
+    if command:
+        tried = True
+        argv = shlex.split(command)
+        argv[0] = os.path.expanduser(argv[0])
+        rc, _, _ = sysx.run(argv + [clip_message("%s\n%s" % (title, body), 1800)], timeout=60)
+        ok = ok or rc == 0
+    return ok or not tried
+
+
+def clip_message(text, n):
+    return text if len(text) <= n else text[: n - 1] + "…"
+
+
+def should_notify(cfg, st, event, now):
+    if event.get("kind") == "seed":
+        return True
+    if event["key"] in st.get("acked", {}):
+        return False
+    if event.get("once"):
+        return True
+    if event.get("level") == "info" or event.get("kind") not in cfg["notify"]["alarm_kinds"]:
+        return False
+    last = st.get("notified", {}).get(event["key"])
+    if last is None:
+        return True
+    window = DAY if (event.get("kind") in FAST_RENOTIFY and event.get("growth")) else \
+        (cfg["notify"].get("renotify_days") or 0) * DAY
+    return bool(window) and now - last >= window
+
+
+def notify_events(sysx, cfg, st, events, host, now, send=True):
+    """At most one message per run: everything that should alert, batched."""
+    chosen = [e for e in events if should_notify(cfg, st, e, now)]
+    pending = [p for p in st.get("pending", []) if now - p.get("ts", 0) < 3 * DAY]
+    notified = st.setdefault("notified", {})
+    for e in chosen:
+        notified[e["key"]] = int(now)
+    for key in [k for k, ts in notified.items() if now - ts > 90 * DAY]:
+        del notified[key]
+    if chosen:
+        if len(chosen) == 1:
+            title, body = chosen[0]["title"], chosen[0].get("detail", "")
+        else:
+            title = "%d new alarms" % len(chosen)
+            body = "\n".join("• %s: %s" % (e["title"], e.get("detail", "")) for e in chosen)
+        critical = any(e.get("level") == "alarm" and e.get("kind") != "crash" for e in chosen)
+        pending.append({"ts": int(now), "title": "sentinel@%s: %s" % (host, title), "body": body,
+                        "urgency": "critical" if critical else "normal"})
+    sent = []
+    if send and pending:
+        if len(pending) == 1:
+            message = pending[0]
+        else:
+            message = {"title": "sentinel@%s: %d messages" % (host, len(pending)),
+                       "body": "\n".join("%s\n%s" % (p["title"], p["body"]) for p in pending),
+                       "urgency": "critical" if any(p["urgency"] == "critical" for p in pending) else "normal"}
+        if deliver(sysx, cfg, message["title"], message["body"], message["urgency"]):
+            sent, pending = pending, []
+    elif not send:
+        sent, pending = pending, []
+    st["pending"] = pending
+    return sent
+
+
+# --------------------------------------------------------------------------- commands
+
+def run_check(sysx, cfg, directory, send=True, timing=False):
+    os.makedirs(directory, exist_ok=True)
+    state_path = os.path.join(directory, "state.json")
+    st = read_json(state_path, {})
+    now = sysx.now()
+    seeding = not st.get("seeded_at")
+    started = time.monotonic()
+    ctx = Ctx(sysx, cfg, st, now, seeding)
+    host = sysx.hostname()
+    status = {"schema": SCHEMA, "version": VERSION, "host": host, "generated": int(now),
+              "generated_iso": dt.datetime.fromtimestamp(now, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "boot_id": ctx.boot_id, "uptime_s": int(ctx.uptime), "seeded_at": 0, "duration_s": 0.0,
+              "summary": {}, "problems": []}
+    timings = {}
+    for name, fn in COLLECTORS:
+        t0 = time.monotonic()
+        if not cfg[name].get("enabled", True):
+            status[name] = {"available": False, "enabled": False}
+            continue
+        try:
+            status[name] = fn(ctx)
+        except Exception as e:  # one broken check must not take the others down
+            status[name] = {"available": False, "error": "%s: %s" % (type(e).__name__, e)}
+            print("sentinel: %s check failed: %s: %s" % (name, type(e).__name__, e), file=sys.stderr)
+        timings[name] = round(time.monotonic() - t0, 3)
+    if seeding:
+        st["seeded_at"] = int(now)
+        st.setdefault("digest", {})["last"] = int(now)
+        for a in st.get("alarms", {}).values():
+            a["last_event"] = int(now)
+        notified = st.setdefault("notified", {})
+        for key in st.get("alarms", {}):
+            notified[key] = int(now)
+    status["seeded_at"] = st["seeded_at"]
+    finalize_status(st, status, now)
+    events = ctx.events
+    if seeding:
+        events = [seed_summary(host, status, st, now)]
+    sent = notify_events(sysx, cfg, st, events, host, now, send=send)
+    append_events(directory, events)
+    if send and st.get("digest", {}).get("retry"):
+        # The daily digest could not be delivered (nobody logged in, say): try again now.
+        d = build_digest(st, status, read_events(directory, st["digest"].get("last", 0)), now)
+        if d["empty"] or send_digest(sysx, cfg, d):
+            st["digest"]["retry"] = False
+            if not d["empty"]:
+                st["digest"]["last"] = status["digest"]["last"] = int(now)
+    st["last_run"] = int(now)
+    status["duration_s"] = round(time.monotonic() - started, 3)
+    status["timings_s"] = timings
+    status["notify_pending"] = len(st.get("pending", []))
+    write_json(state_path, st)
+    write_json(os.path.join(directory, "status.json"), status, pretty=True)
+    return status, events, sent
+
+
+def cmd_run(args):
+    cfg = load_config()
+    directory = state_dir()
+    os.makedirs(directory, exist_ok=True)
+    try:
+        with Lock(directory, wait=0 if args.quiet else 20):
+            status, events, sent = run_check(System(), cfg, directory, send=not args.no_notify)
+    except TimeoutError:
+        if not args.quiet:
+            print("sentinel: another run is in progress", file=sys.stderr)
+        return 0
+    if args.quiet:
+        return 0
+    s = status["summary"]
+    print("sentinel %s: %s (%d alarms, %d warnings) in %.2f s" % (
+        status["host"], s["headline"], s["alarms"], s["warnings"], status["duration_s"]))
+    if args.timing:
+        print("  " + "  ".join("%s %.3f" % kv for kv in status["timings_s"].items()))
+    for e in events:
+        print("  [%s] %s%s" % (e["kind"], e["title"], ("\n    " + e["detail"].replace("\n", "\n    ")) if e.get("detail") else ""))
+    if events and args.no_notify:
+        print("  (notifications held back: --no-notify)")
+    return 0
+
+
+class Paint:
+    """Ember palette on a TTY, plain text otherwise."""
+    COLORS = {"fg": (216, 203, 191), "dim": (122, 103, 90), "orange": (255, 140, 26),
+              "gold": (245, 165, 36), "red": (229, 72, 77), "sub": (178, 163, 151)}
+
+    def __init__(self, enabled):
+        self.enabled = enabled
+
+    def __call__(self, text, color, bold=False):
+        if not self.enabled:
+            return text
+        r, g, b = self.COLORS[color]
+        return "\033[%s38;2;%d;%d;%dm%s\033[0m" % ("1;" if bold else "", r, g, b, text)
+
+
+def use_color(args):
+    if getattr(args, "color", "auto") == "always":
+        return True
+    if getattr(args, "color", "auto") == "never" or os.environ.get("NO_COLOR"):
+        return False
+    return sys.stdout.isatty()
+
+
+def render_status(status, paint, show_all=False, now=None):
+    now = now or time.time()
+    out = []
+    s = status.get("summary", {})
+    level = s.get("level", "ok")
+    mark = {"ok": paint("● all quiet", "orange"), "warn": paint("● %d warnings" % s.get("warnings", 0), "gold"),
+            "alarm": paint("● %d alarms" % s.get("alarms", 0), "red", True)}[level]
+    if level == "alarm" and s.get("warnings"):
+        mark += paint(", %d warnings" % s["warnings"], "gold")
+    age = now - status.get("generated", now)
+    out.append("%s %s  %s  %s" % (
+        paint("SENTINEL", "orange", True), paint(status.get("host", "?"), "fg", True), mark,
+        paint("· checked %s ago in %.2f s" % (fmt_age(age), status.get("duration_s", 0)), "dim")))
+    if age > 3600:
+        out.append(paint("  last check is old: is sentinel.timer running? (systemctl --user status sentinel.timer)", "gold"))
+
+    def head(name, note=""):
+        out.append("")
+        out.append("%s  %s" % (paint(name, "orange", True), paint(note, "dim")))
+
+    problems = status.get("problems", [])
+    if problems:
+        head("PROBLEMS", "silence one with: sentinel ack KEY")
+        for p in problems:
+            color = "dim" if p["acked"] else {"alarm": "red", "warn": "gold"}.get(p["level"], "sub")
+            sign = "·" if p["acked"] else {"alarm": "✗", "warn": "!"}.get(p["level"], "·")
+            out.append("  %s %s  %s" % (paint(sign, color, True), paint(p["title"], color),
+                                        paint(p["key"] + (" (acked)" if p["acked"] else ""), "dim")))
+            detail = clip(p.get("detail", ""), 150)
+            if now - p.get("since", now) > 6 * HOUR:
+                detail = (detail + " · " if detail else "") + "since " + fmt_dt(p["since"])
+            if detail:
+                out.append("      %s" % paint(detail, "dim" if p["acked"] else "sub"))
+
+    cr = status.get("crashes", {})
+    if cr.get("enabled", True):
+        if not cr.get("available", True):
+            head("CRASHES", "unavailable: %s" % cr.get("error", "journal not readable"))
+        else:
+            head("CRASHES", "%d dumps · %d signatures · %d acked" % (
+                cr.get("dumps", 0), cr.get("signatures_total", 0), cr.get("acked", 0)))
+            rows = cr.get("signatures", [])
+            shown = rows if show_all else [r for r in rows if r["new"]] + [r for r in rows if not r["new"]][:8]
+            for r in shown[: None if show_all else 12]:
+                tag = paint("NEW ", "red", True) if r["new"] else paint("ack ", "dim") if r["acked"] else "    "
+                color = "dim" if r["acked"] else "fg"
+                span = fmt_day(r["first_seen"]) if fmt_day(r["first_seen"]) == fmt_day(r["last_seen"]) else \
+                    "%s → %s" % (fmt_day(r["first_seen"]), fmt_day(r["last_seen"]))
+                out.append("  %s%s %s %s  %s" % (
+                    tag, paint(("%s %s" % (clip(r["name"], 22), r["signal"].replace("SIG", ""))).ljust(28), color),
+                    paint(("×%d" % r["count"]).rjust(5), "gold" if not r["acked"] else "dim"),
+                    paint(span.ljust(13), "dim"), paint(clip(" ← ".join(r["frames"]) or "no stack trace", 60), "sub" if not r["acked"] else "dim")))
+                if show_all or r["new"]:
+                    out.append("      %s" % paint(r["id"], "dim"))
+            if not show_all and len(rows) > len(shown[:12]):
+                out.append(paint("  … %d more: sentinel status --all" % (len(rows) - len(shown[:12])), "dim"))
+
+    un = status.get("units", {})
+    if un.get("enabled", True):
+        failed = un.get("failed", [])
+        off = [k for k, v in un.get("available", {}).items() if not v]
+        head("UNITS", ("%d failed" % len(failed) if failed else "none failed") +
+             (" · could not ask: %s" % ", ".join(off) if off else ""))
+        for u in failed:
+            out.append("  %s %s %s" % (paint("!", "gold", True), paint("%s (%s)" % (u["unit"], u["scope"]), "fg"),
+                                       paint("since " + fmt_dt(u["since"]), "dim")))
+
+    jn = status.get("journal", {})
+    if jn.get("enabled", True) and jn.get("available", True):
+        head("JOURNAL", "%s lines in %s · limit %s/h%s" % (
+            fmt_count(jn.get("total_lines", 0)), fmt_age(jn.get("window_s", 0)),
+            fmt_count(jn.get("threshold_lines_per_hour", 0)), "" if jn.get("fresh", True) else " · earlier reading"))
+        for r in jn.get("top", [])[: None if show_all else 6]:
+            color = "dim" if r.get("acked") else "gold" if r["flagged"] else "fg"
+            out.append("  %s %s%s" % (
+                paint(clip(r["emitter"], 34).ljust(34), color),
+                paint(("%s/h" % fmt_count(r["lines_per_hour"])).rjust(11), color),
+                paint('  "%s"' % clip(r.get("sample", ""), 70), "dim") if r.get("sample") else ""))
+
+    dk = status.get("disks", {})
+    if dk.get("enabled", True) and ("devices" in dk):
+        head("DISKS", dk.get("smart_note", ""))
+        for d in dk.get("devices", []):
+            color = "red" if d["write_flagged"] and not d["acked"] else "fg"
+            bits = ["24 h %s" % fmt_bytes(d["written_24h_bytes"])]
+            if d.get("written_per_day_7d_bytes") is not None:
+                bits.append("%s/day avg" % fmt_bytes(d["written_per_day_7d_bytes"]))
+            if d.get("history_s", 0) < DAY:
+                bits.append("%s of history" % fmt_age(d.get("history_s", 0)))
+            sm = d.get("smart")
+            if sm and sm.get("available"):
+                a = sm.get("attrs", {})
+                health = "SMART %s" % ("; ".join(sm["problems"]) if sm["problems"] else "ok")
+                if a.get("wear_percent") is not None:
+                    health += ", wear %d %%" % a["wear_percent"]
+                if a.get("temperature_c") is not None:
+                    health += ", %d °C" % a["temperature_c"]
+                bits.append(health)
+            out.append("  %s %s  %s" % (paint(d["name"].ljust(9), color, True),
+                                        paint(clip(d["model"] or d["id"], 28).ljust(28), "sub"),
+                                        paint(" · ".join(bits), color if color == "red" else "fg")))
+        for m in dk.get("mounts", []):
+            color = "red" if m["flagged"] and not m["acked"] else "fg"
+            bits = ["%.0f %% of %s" % (m["used_percent"], fmt_bytes(m["size_bytes"])), "%s free" % fmt_bytes(m["avail_bytes"])]
+            g = m.get("growth_bytes_per_day")
+            if g is not None:
+                bits.append("%s%s/day" % ("+" if g >= 0 else "−", fmt_bytes(abs(g))))
+                if m.get("days_to_full") is not None and m["days_to_full"] < 3650:
+                    bits.append("full in ~%.0f days" % m["days_to_full"])
+            else:
+                bits.append("forecast after 6 h of history")
+            out.append("  %s  %s" % (paint(clip(m["mount"], 38).ljust(38), color, True), paint(" · ".join(bits), color)))
+
+    kn = status.get("kernel", {})
+    if kn.get("enabled", True):
+        if not kn.get("available", True):
+            head("KERNEL", "log unavailable")
+        else:
+            io, other = kn.get("io_errors", []), kn.get("other_errors", [])
+            head("KERNEL", "last 7 days · %s" % ("%d sources of I/O errors" % len(io) if io else "no I/O errors"))
+            for r in io:
+                out.append("  %s %s %s  %s" % (paint("✗", "red", True), paint(r["source"].ljust(12), "red"),
+                                               paint(("×%d" % r["count"]).rjust(6), "gold"),
+                                               paint("%s  %s" % (fmt_dt(r["last"]), clip(r["sample"], 90)), "sub")))
+            other = sorted(other, key=lambda r: (not r.get("notable"), -r["last"]))
+            for r in other[: None if show_all else 5]:
+                out.append("  %s %s %s  %s" % (paint("!" if r.get("notable") else " ", "gold", True),
+                                              paint(r["source"].ljust(12), "gold" if r.get("notable") else "fg"),
+                                              paint(("×%d" % r["count"]).rjust(6), "gold"),
+                                              paint("%s  %s" % (fmt_dt(r["last"]), clip(r["sample"], 90)), "dim")))
+
+    th = status.get("thermals", {})
+    sensors = th.get("sensors", [])
+    if sensors:
+        ranked = sorted(sensors, key=lambda r: -(r["max_today_c"] / r["limit_c"] if r.get("limit_c") else 0))
+        head("THERMALS", "now / max today / limit")
+        for r in ranked[: None if show_all else 5]:
+            color = "gold" if r["flagged"] and not r["acked"] else "fg"
+            out.append("  %s %s" % (paint(clip(r["sensor"], 34).ljust(34), color),
+                                    paint("%3.0f° / %3.0f° / %s" % (r["current_c"], r["max_today_c"],
+                                          "%.0f°" % r["limit_c"] if r.get("limit_c") else "–"), color)))
+    return "\n".join(out)
+
+
+def cmd_status(args):
+    directory = state_dir()
+    status = read_json(os.path.join(directory, "status.json"), None)
+    if status is None:
+        print("sentinel: no check has run yet (sentinel run)", file=sys.stderr)
+        return 2
+    if args.json:
+        json.dump(status, sys.stdout, indent=1)
+        sys.stdout.write("\n")
+    else:
+        print(render_status(status, Paint(use_color(args)), show_all=args.all))
+    if args.exit_code:
+        return {"ok": 0, "warn": 1, "alarm": 2}.get(status.get("summary", {}).get("level", "ok"), 0)
+    return 0
+
+
+def build_digest(st, status, events, now):
+    since = st.get("digest", {}).get("last", 0)
+    new, repeats, cleared = [], {}, []
+    for e in events:
+        if e.get("kind") == "seed":
+            new.append(e)
+        elif e.get("repeat"):
+            r = repeats.setdefault(e["key"], {"key": e["key"], "title": "", "count": 0, "detail": e.get("detail", "")})
+            r["count"] += e.get("count", 1)
+            r["title"] = e["title"]
+        elif e.get("cleared"):
+            cleared.append(e)
+        else:
+            new.append(e)
+    new_keys = {e["key"] for e in new}
+    ongoing = [p for p in (status or {}).get("problems", [])
+               if not p["acked"] and p["key"] not in new_keys and p.get("since", 0) <= since]
+    numbers = []
+    for d in (status or {}).get("disks", {}).get("devices", []):
+        days = d.get("written_by_day", {})
+        yesterday = days.get(local_date(now - DAY))
+        if yesterday:
+            numbers.append("%s wrote %s yesterday%s" % (
+                d["name"], fmt_bytes(yesterday),
+                " (%s/day average)" % fmt_bytes(d["written_per_day_7d_bytes"]) if d.get("written_per_day_7d_bytes") else ""))
+    for m in (status or {}).get("disks", {}).get("mounts", []):
+        if m.get("days_to_full") is not None and m["days_to_full"] < 365:
+            numbers.append("%s %.0f %% full, ~%.0f days left" % (m["mount"], m["used_percent"], m["days_to_full"]))
+    return {"schema": SCHEMA, "host": (status or {}).get("host", socket.gethostname()), "since": since,
+            "until": int(now), "empty": not (new or repeats or cleared),
+            "new": new, "repeats": sorted(repeats.values(), key=lambda r: -r["count"]),
+            "cleared": cleared, "ongoing": ongoing, "numbers": numbers}
+
+
+def render_digest(d, paint):
+    out = ["%s %s  %s" % (paint("SENTINEL DIGEST", "orange", True), paint(d["host"], "fg", True),
+                          paint("since %s" % (fmt_dt(d["since"]) if d["since"] else "the start"), "dim"))]
+    if d["empty"]:
+        out.append(paint("  nothing new", "dim"))
+    if d["new"]:
+        out.append(paint("NEW", "orange", True))
+        for e in d["new"]:
+            color = {"alarm": "red", "warn": "gold"}.get(e.get("level"), "fg")
+            out.append("  %s %s" % (paint({"alarm": "✗", "warn": "!"}.get(e.get("level"), "·"), color, True),
+                                    paint(e["title"], color)))
+            for line in (e.get("detail") or "").splitlines():
+                out.append("      %s" % paint(clip(line, 220), "sub"))
+    if d["repeats"]:
+        out.append(paint("REPEATS", "orange", True))
+        for r in d["repeats"]:
+            out.append("  %s %s" % (paint("·", "gold"), paint(re.sub(r" ×\d+ \(", " ×%d (" % r["count"], r["title"]), "fg")))
+    if d["cleared"]:
+        out.append(paint("GONE", "orange", True))
+        for e in d["cleared"]:
+            out.append("  %s %s" % (paint("·", "dim"), paint(e["title"], "sub")))
+    if d["ongoing"] and not d["empty"]:
+        out.append(paint("STILL THERE", "orange", True))
+        for p in d["ongoing"]:
+            out.append("  %s %s %s" % (paint("·", "dim"), paint(p["title"], "sub"), paint(clip(p.get("detail", ""), 100), "dim")))
+    if d["numbers"] and not d["empty"]:
+        out.append(paint("NUMBERS", "orange", True))
+        for n in d["numbers"]:
+            out.append("  %s" % paint(n, "sub"))
+    return "\n".join(out)
+
+
+def send_digest(sysx, cfg, d):
+    body = render_digest(d, Paint(False)).split("\n", 1)[1]
+    return deliver(sysx, cfg, "sentinel@%s: daily digest" % d["host"], clip_message(body, 1700))
+
+
+def cmd_digest(args):
+    cfg = load_config()
+    directory = state_dir()
+    os.makedirs(directory, exist_ok=True)
+    state_path = os.path.join(directory, "state.json")
+    sysx = System()
+    with Lock(directory):
+        st = read_json(state_path, {})
+        if not st.get("seeded_at"):
+            print("sentinel: no check has run yet (sentinel run)", file=sys.stderr)
+            return 2
+        now = sysx.now()
+        status = read_json(os.path.join(directory, "status.json"), {})
+        events = read_events(directory, st.get("digest", {}).get("last", 0))
+        d = build_digest(st, status, events, now)
+        if args.json:
+            json.dump(d, sys.stdout, indent=1)
+            sys.stdout.write("\n")
+        else:
+            print(render_digest(d, Paint(use_color(args))))
+        delivered = True
+        if args.notify and not d["empty"] and cfg["notify"].get("digest", True):
+            delivered = send_digest(sysx, cfg, d)
+            if not delivered:
+                print("sentinel: digest could not be delivered, the next check tries again", file=sys.stderr)
+                st.setdefault("digest", {})["retry"] = True
+                write_json(state_path, st)
+        if not args.peek and delivered:
+            st.setdefault("digest", {})["last"] = int(now)
+            st["digest"]["retry"] = False
+            write_json(state_path, st)
+            if status:
+                status.setdefault("digest", {})["last"] = int(now)
+                write_json(os.path.join(directory, "status.json"), status, pretty=True)
+    return 0
+
+
+def find_keys(st, status, needle):
+    """Crash signature ids and problem keys matching `needle` (exact, else prefix)."""
+    sigs = st.get("crashes", {}).get("signatures", {})
+    keys = ["crash:" + sid for sid in sigs]
+    keys += [p["key"] for p in (status or {}).get("problems", []) if p["key"] not in keys]
+    keys += [k for k in st.get("acked", {}) if k not in keys]
+    bare = needle[6:] if needle.startswith("crash:") else needle
+    exact = [k for k in keys if k == needle or k == "crash:" + bare]
+    if exact:
+        return exact
+    return [k for k in keys if k.startswith(needle) or k.startswith("crash:" + bare)]
+
+
+def cmd_ack(args, undo=False):
+    directory = state_dir()
+    state_path = os.path.join(directory, "state.json")
+    status_path = os.path.join(directory, "status.json")
+    with Lock(directory):
+        st = read_json(state_path, {})
+        status = read_json(status_path, {})
+        found = find_keys(st, status, args.key)
+        if not found:
+            print("sentinel: nothing matches %r (see `sentinel status --all`)" % args.key, file=sys.stderr)
+            return 1
+        if len(found) > 1 and not args.all:
+            print("sentinel: %r matches %d entries; be more specific or add --all:" % (args.key, len(found)), file=sys.stderr)
+            for k in found[:20]:
+                print("  " + (k[6:] if k.startswith("crash:") else k), file=sys.stderr)
+            return 1
+        acked = st.setdefault("acked", {})
+        sigs = st.get("crashes", {}).get("signatures", {})
+        now = int(time.time())
+        for key in found:
+            sig = sigs.get(key[6:]) if key.startswith("crash:") else None
+            if undo:
+                acked.pop(key, None)
+                if sig:
+                    sig.pop("acked", None)
+                    sig.pop("ack_note", None)
+            else:
+                acked[key] = {"at": now, "note": args.note or ""}
+                if sig:
+                    sig["acked"] = True
+                    sig["ack_note"] = args.note or ""
+            print("%s %s" % ("unacked" if undo else "acked", key[6:] if key.startswith("crash:") else key))
+        write_json(state_path, st)
+        if status:
+            was = status.get("crashes", {})
+            status["crashes"] = crash_section(st, now, was.get("available", True), was.get("error", ""))
+            for section, rows, prefix, field in (("journal", "top", "journal:", "emitter"),
+                                                 ("journal", "flagged", "journal:", "emitter"),
+                                                 ("thermals", "sensors", "thermal:", "sensor")):
+                for row in status.get(section, {}).get(rows, []):
+                    row["acked"] = (prefix + row[field]) in acked
+            for d in status.get("disks", {}).get("devices", []):
+                d["acked"] = ("disk_write:" + d["id"]) in acked
+            for m in status.get("disks", {}).get("mounts", []):
+                m["acked"] = ("disk_fill:" + m["mount"]) in acked
+            finalize_status(st, status, now)
+            write_json(status_path, status, pretty=True)
+    return 0
+
+
+def cmd_show(args):
+    directory = state_dir()
+    st = read_json(os.path.join(directory, "state.json"), {})
+    sigs = st.get("crashes", {}).get("signatures", {})
+    found = [k[6:] for k in find_keys(st, {}, args.signature) if k.startswith("crash:") and k[6:] in sigs]
+    if not found:
+        print("sentinel: no crash signature matches %r" % args.signature, file=sys.stderr)
+        return 1
+    paint = Paint(use_color(args))
+    for sid in found:
+        sig = sigs[sid]
+        print("%s  %s" % (paint(sid, "orange", True), paint("acked: %s" % sig.get("ack_note", "") if sig.get("acked") else "", "dim")))
+        print("  exe     %s" % sig["exe"])
+        print("  signal  %s" % sig["signal"])
+        print("  count   %d   first %s   last %s" % (sig["count"], fmt_dt(sig["first_seen"]), fmt_dt(sig["last_seen"])))
+        if sig.get("unit"):
+            print("  unit    %s" % sig["unit"])
+        print("  frames  %s" % (" ← ".join(sig.get("frames", [])) or "no stack trace"))
+        for line in sig.get("last_trace", []):
+            print(paint("    " + line, "sub"))
+        if sig.get("last_pid"):
+            print(paint("  more: coredumpctl info %d%s" % (
+                sig["last_pid"], "   ·   coredumpctl gdb %d" % sig["last_pid"] if sig.get("core") else ""), "dim"))
+    return 0
+
+
+def cmd_smart_dump(args):
+    """Run as root from a system timer: write `smartctl -j` per disk where sentinel can read it."""
+    sysx = System()
+    cfg = load_config(args.config) if args.config else {"disks": DEFAULTS["disks"]}
+    directory = args.dir or cfg["disks"]["smart_dir"]
+    os.makedirs(directory, exist_ok=True)
+    stats = parse_diskstats(sysx.read("/proc/diskstats"))
+    wrote = 0
+    for name in sysx.listdir("/sys/block"):
+        if name not in stats or matches(name, DEFAULTS["disks"]["ignore_devices"]):
+            continue
+        if (sysx.read("/sys/block/%s/removable" % name) or "0").strip() == "1":
+            continue
+        rc, out, _ = sysx.run(SMARTCTL + ["/dev/" + name], timeout=60)
+        if rc == 127:
+            print("sentinel: smartctl not found (install smartmontools)", file=sys.stderr)
+            return 1
+        try:
+            doc = json.loads(out)
+        except ValueError:
+            continue
+        if parse_smart(doc).get("asleep"):
+            continue  # do not replace a good dump with "disk asleep"
+        path = os.path.join(directory, name + ".json")
+        with open(path + ".tmp", "w") as f:
+            json.dump(doc, f)
+        os.chmod(path + ".tmp", 0o644)
+        os.replace(path + ".tmp", path)
+        wrote += 1
+    print("sentinel: wrote SMART data for %d disks to %s" % (wrote, directory))
+    return 0
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="sentinel", description="Per-machine health watcher: tells you once, not every time.")
+    p.add_argument("--version", action="version", version="sentinel " + VERSION)
+    p.add_argument("--color", choices=["auto", "always", "never"], default="auto")
+    sub = p.add_subparsers(dest="cmd")
+    r = sub.add_parser("run", help="check everything once (what the timer runs)")
+    r.add_argument("--no-notify", action="store_true", help="record findings but send nothing")
+    r.add_argument("--quiet", action="store_true", help="print nothing; skip if another run holds the lock")
+    r.add_argument("--timing", action="store_true", help="show how long each check took")
+    s = sub.add_parser("status", help="show what the last check saw")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--all", action="store_true", help="every crash signature, emitter and sensor")
+    s.add_argument("--exit-code", action="store_true", help="exit 1 on warnings, 2 on alarms")
+    d = sub.add_parser("digest", help="what changed since the last digest")
+    d.add_argument("--json", action="store_true")
+    d.add_argument("--notify", action="store_true", help="also send it (only when there is news)")
+    d.add_argument("--peek", action="store_true", help="do not mark it as read")
+    for name, helptext in (("ack", "silence a known crash signature or problem key"), ("unack", "undo an ack")):
+        a = sub.add_parser(name, help=helptext)
+        a.add_argument("key", help="signature id, problem key, or a prefix of one")
+        a.add_argument("--all", action="store_true", help="apply to every match of the prefix")
+        if name == "ack":
+            a.add_argument("--note", default="", help="why it is fine")
+    w = sub.add_parser("show", help="details of a crash signature")
+    w.add_argument("signature")
+    sd = sub.add_parser("smart-dump", help="(root helper) save smartctl -j per disk for sentinel to read")
+    sd.add_argument("--dir")
+    sd.add_argument("--config")
+    args = p.parse_args(argv)
+    if args.cmd == "run":
+        return cmd_run(args)
+    if args.cmd == "status" or args.cmd is None:
+        if args.cmd is None:
+            args = p.parse_args(["status"])
+        return cmd_status(args)
+    if args.cmd == "digest":
+        return cmd_digest(args)
+    if args.cmd == "ack":
+        return cmd_ack(args)
+    if args.cmd == "unack":
+        args.note = ""
+        return cmd_ack(args, undo=True)
+    if args.cmd == "show":
+        return cmd_show(args)
+    if args.cmd == "smart-dump":
+        return cmd_smart_dump(args)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        sys.exit(0)
+    except KeyboardInterrupt:
+        sys.exit(130)

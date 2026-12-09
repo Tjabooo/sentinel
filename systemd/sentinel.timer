@@ -1,0 +1,10 @@
+[Unit]
+Description=sentinel: health check every @INTERVAL@
+
+[Timer]
+OnStartupSec=3min
+OnUnitActiveSec=@INTERVAL@
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target
