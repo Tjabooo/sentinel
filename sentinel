@@ -540,15 +540,20 @@ def signature_frames(trace, n):
     return out
 
 
+def norm_version(text):
+    """Wildcard version numbers: app-1.0.171 and app-1.0.172 are the same thing."""
+    return re.sub(r"\d+(?:[._]\d+)+", "*", text)
+
+
 def norm_exe(exe):
-    exe = re.sub(r" \(deleted\)$", "", exe)
-    return re.sub(r"\d+(?:[._]\d+)+", "*", exe)
+    return norm_version(re.sub(r" \(deleted\)$", "", exe))
 
 
 def signature_id(exe, signal, frames):
     name = os.path.basename(re.sub(r" \(deleted\)$", "", exe)) or "unknown"
     name = re.sub(r"[^A-Za-z0-9_.+]", "_", name)[:24]
-    digest = hashlib.sha1("|".join([norm_exe(exe), signal] + frames).encode()).hexdigest()[:8]
+    parts = [norm_exe(exe), signal] + [norm_version(f) for f in frames]
+    digest = hashlib.sha1("|".join(parts).encode()).hexdigest()[:8]
     short = signal[3:] if signal.startswith("SIG") else signal
     return "%s-%s-%s" % (name, short, digest)
 
@@ -1721,8 +1726,11 @@ def cmd_status(args):
 
 def build_digest(st, status, events, now):
     since = st.get("digest", {}).get("last", 0)
+    acked = st.get("acked", {})
     new, repeats, cleared = [], {}, []
     for e in events:
+        if e.get("key") in acked:
+            continue  # acked since it happened: no longer news
         if e.get("kind") == "seed":
             new.append(e)
         elif e.get("repeat"):

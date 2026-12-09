@@ -262,6 +262,11 @@ class SignatureTests(unittest.TestCase):
         line = "#2 0x00007fa5ea11975e n/a (/usr/lib/libglib-2.0.so.0.9000.1 (deleted) + 0x6175e)"
         self.assertEqual(sentinel.frame_label(line), "libglib-2.0.so")
 
+    def test_versioned_library_names_do_not_split_a_signature(self):
+        a = sentinel.signature_id("/usr/bin/x", "SIGABRT", ["abort", "libgallium-26.3.1-arch1.3.so"])
+        b = sentinel.signature_id("/usr/bin/x", "SIGABRT", ["abort", "libgallium-26.3.2-arch1.1.so"])
+        self.assertEqual(a, b)
+
     def test_different_signal_or_frames_differ(self):
         a = sentinel.signature_id("/usr/bin/x", "SIGSEGV", ["a"])
         self.assertNotEqual(a, sentinel.signature_id("/usr/bin/x", "SIGABRT", ["a"]))
@@ -880,6 +885,16 @@ class DigestTests(Base):
         self.assertIn("daily digest", " ".join(self.sys.sent[0][1]))
         self.assertIn("New crash: hearth SIGSEGV", self.sys.sent[0][1][-1])
         self.assertFalse(self.state()["digest"]["retry"])
+        self.assertTrue(self.digest()["empty"])
+
+    def test_acked_events_leave_the_digest(self):
+        self.run_check()
+        self.sys.crashes.append(crash_row(self.sys.t + 10, "/usr/bin/hearth", message=TRACE_HEARTH))
+        status, _, _ = self.run_check(advance=900)
+        self.assertFalse(self.digest()["empty"])
+        st = self.state()
+        st["acked"] = {"crash:" + status["crashes"]["signatures"][0]["id"]: {"at": 1, "note": ""}}
+        sentinel.write_json(os.path.join(self.dir, "state.json"), st)
         self.assertTrue(self.digest()["empty"])
 
     def test_ongoing_problems_do_not_make_a_digest(self):
